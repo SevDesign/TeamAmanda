@@ -1,15 +1,16 @@
 <?php
 declare(strict_types=1);
 
-// ADICIONE ESTAS DUAS LINHAS:
-ini_set('display_errors', '0');
-error_reporting(E_ALL);
-
-session_start();
-
-// Cabeçalhos JSON e CORS (Permite chamadas locais ou do GitHub Pages)
 header('Content-Type: application/json; charset=utf-8');
-header('Access-Control-Allow-Origin: *'); // Em produção, troque '*' pelo domínio do seu site
+
+$allowedOriginsRaw = getenv('ALLOWED_ORIGINS') ?: '';
+$allowedOrigins = array_values(array_filter(array_map('trim', explode(',', $allowedOriginsRaw))));
+$origin = $_SERVER['HTTP_ORIGIN'] ?? '';
+
+if ($origin !== '' && in_array($origin, $allowedOrigins, true)) {
+    header("Access-Control-Allow-Origin: {$origin}");
+    header('Vary: Origin');
+}
 header('Access-Control-Allow-Methods: POST, OPTIONS');
 header('Access-Control-Allow-Headers: Content-Type');
 
@@ -18,157 +19,199 @@ if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
     exit;
 }
 
+if ($_SERVER['REQUEST_METHOD'] === 'HEAD') {
+    http_response_code(204);
+    exit;
+}
+
 if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
     http_response_code(405);
-    echo json_encode(['error' => 'Método não permitido. Use POST.']);
+    echo json_encode(['error' => 'Método não permitido.'], JSON_UNESCAPED_UNICODE);
     exit;
 }
 
-// 1. Rate Limiting Simples por Sessão (Máximo de 8 mensagens por minuto)
-$now = time();
-if (!isset($_SESSION['chat_requests'])) {
-    $_SESSION['chat_requests'] = [];
-}
-// Limpa requisições com mais de 60 segundos
-$_SESSION['chat_requests'] = array_filter($_SESSION['chat_requests'], fn($t) => ($now - $t) < 60);
-
-if (count($_SESSION['chat_requests']) >= 8) {
-    http_response_code(429);
-    echo json_encode([
-        'reply' => 'Você enviou muitas mensagens seguidas. Aguarde um instante ou chame a Amanda direto no WhatsApp: https://wa.me/5588992474831'
-    ]);
+$apiKey = trim((string)(getenv('GEMINI_API_KEY') ?: ''));
+if ($apiKey === '') {
+    http_response_code(500);
+    echo json_encode(['error' => 'Chave da API não configurada.'], JSON_UNESCAPED_UNICODE);
     exit;
 }
-$_SESSION['chat_requests'][] = $now;
 
-// 2. Carrega a API Key do arquivo .env ou variáveis de ambiente do servidor
-function getApiKey(): ?string {
-    $envKey = getenv('GEMINI_API_KEY');
-    if ($envKey) return $envKey;
+// Ordem de modelos: usa GEMINI_MODELS (separado por vírgula) se definido,
+// ou começa por GEMINI_MODEL e cai para alternativas caso algum demore/falhe.
+$modelsRaw = trim((string)(getenv('GEMINI_MODELS') ?: ''));
+if ($modelsRaw !== '') {
+    $models = array_values(array_filter(array_map('trim', explode(',', $modelsRaw))));
+} else {
+    $primaryModel = trim((string)(getenv('GEMINI_MODEL') ?: 'gemini-3.8-flash'));
+    $models = array_values(array_unique(array_filter([
+        $primaryModel,
+        'gemini-3.1-flash-lite',
+        'gemini-3.5-flash',
+    ])));
+}
 
-    $envFile = __DIR__ . '/../.env';
-    if (file_exists($envFile)) {
-        $lines = file($envFile, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
-        foreach ($lines as $line) {
-            if (str_starts_with(trim($line), '#')) continue;
-            [$name, $value] = explode('=', $line, 2) + [NULL, NULL];
-            if (trim((string)$name) === 'GEMINI_API_KEY') {
-                return trim((string)$value, " \t\n\r\0\x0B\"'");
-            }
+if (empty($models)) {
+    $models = ['gemini-3.8-flash'];
+}
+
+$rawInput = file_get_contents('php://input');
+$data = json_decode($rawInput ?: '', true);
+
+if (!is_array($data)) {
+    http_response_code(400);
+    echo json_encode(['error' => 'JSON inválido.'], JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
+$message = trim((string)($data['message'] ?? ''));
+if ($message === '' && !empty($data['history']) && is_array($data['history'])) {
+    $lastItem = end($data['history']);
+    if (is_array($lastItem)) {
+        if (!empty($lastItem['text'])) {
+            $message = trim((string)$lastItem['text']);
+        } elseif (!empty($lastItem['parts'][0]['text'])) {
+            $message = trim((string)$lastItem['parts'][0]['text']);
         }
     }
-    return null;
 }
 
-$apiKey = getApiKey();
-if (!$apiKey) {
-    http_response_code(500);
-    echo json_encode(['error' => 'Chave da API do Gemini não configurada no servidor.']);
-    exit;
-}
-
-// 3. Recebe e valida o JSON enviado pelo Frontend
-$rawInput = file_get_contents('php://input');
-$data = json_decode($rawInput, true);
-
-if (!isset($data['history']) || !is_array($data['history']) || empty($data['history'])) {
+if ($message === '') {
     http_response_code(400);
-    echo json_encode(['error' => 'Histórico de conversa inválido.']);
+    echo json_encode(['error' => 'Mensagem vazia.'], JSON_UNESCAPED_UNICODE);
     exit;
 }
 
-// Sanitiza e limita o histórico às últimas 10 mensagens para economizar tokens
-$history = array_slice($data['history'], -10);
-$validContents = [];
+$history = [];
+if (!empty($data['history']) && is_array($data['history'])) {
+    foreach (array_slice($data['history'], -8) as $item) {
+        if (!is_array($item)) {
+            continue;
+        }
 
-foreach ($history as $msg) {
-    $role = ($msg['role'] ?? '') === 'model' ? 'model' : 'user';
-    $text = trim((string)($msg['parts'][0]['text'] ?? ''));
-    if ($text !== '') {
-        // Limita tamanho máximo de cada mensagem enviada pelo usuário (evita abuso de tokens)
-        $validText = substr($text, 0, 500);
-        $validContents[] = [
-            'role' => $role,
-            'parts' => [['text' => $validText]]
-        ];
+        $role = (($item['role'] ?? 'user') === 'model') ? 'model' : 'user';
+        $text = '';
+
+        if (!empty($item['text']) && is_string($item['text'])) {
+            $text = trim($item['text']);
+        } elseif (!empty($item['parts'][0]['text']) && is_string($item['parts'][0]['text'])) {
+            $text = trim($item['parts'][0]['text']);
+        }
+
+        if ($text !== '') {
+            $history[] = [
+                'role' => $role,
+                'parts' => [['text' => mb_substr($text, 0, 1500)]],
+            ];
+        }
     }
 }
 
-// 4. Instrução de Sistema (Blindagem de escopo + Preços Forquilha e Sobral)
-$systemInstruction = <<<EOT
-Você é o assistente virtual da Amanda Saraiva, Personal Trainer (CREF 023211-G/CE) e especialista em Treinamento Funcional.
-Seu Tom de Voz: Acolhedor, empático, paciente e respeitoso. Seu público-alvo são mulheres de 40+ anos e pessoas idosas buscando autonomia, saúde e mobilidade.
-Locais de Atendimento: Academias parceiras em Forquilha e Sobral (Ceará).
-Formatos: Presencial. Individual, em Dupla ou em Trio (Trio apenas para Funcional).
+$lastHistoryText = '';
+if (!empty($history)) {
+    $lastEntry = end($history);
+    $lastHistoryText = (string)($lastEntry['parts'][0]['text'] ?? '');
+}
 
-Tabela de Preços em FORQUILHA (Mensalidade):
-Treinamento Funcional (Forquilha):
-- Individual: 2x (R$55), 3x (R$65), 4x (R$75), 5x (R$85).
-- Dupla (por pessoa): 2x (R$40), 3x (R$50), 4x (R$60), 5x (R$70).
-- Trio (por pessoa): 2x (R$35), 3x (R$45), 4x (R$50), 5x (R$60).
-Personal Trainer Musculação (Forquilha):
-- Individual: 2x (R$200), 3x (R$250), 4x (R$300), 5x (R$350).
-- Dupla (por pessoa): 2x (R$150), 3x (R$175), 4x (R$200), 5x (R$250).
+$cleanMessage = mb_substr($message, 0, 1500);
+if ($lastHistoryText !== $cleanMessage) {
+    $history[] = [
+        'role' => 'user',
+        'parts' => [['text' => $cleanMessage]],
+    ];
+}
 
-Tabela de Preços em SOBRAL (Mensalidade):
-Treinamento Funcional (Sobral):
-- Individual: 2x (R$90), 3x (R$110), 4x (R$130), 5x (R$150).
-- Dupla (por pessoa): 2x (R$75), 3x (R$90), 4x (R$105), 5x (R$120).
-- Trio (por pessoa): 2x (R$65), 3x (R$80), 4x (R$95), 5x (R$110).
-Personal Trainer Musculação (Sobral):
-- Individual: 2x (R$300), 3x (R$380), 4x (R$450), 5x (R$520).
-- Dupla (por pessoa): 2x (R$240), 3x (R$300), 4x (R$360), 5x (R$420).
+$systemPrompt = <<<PROMPT
+Você é o assistente virtual do Team Amanda (personal trainer Amanda Saraiva), atendendo em Sobral e Forquilha (CE).
+Seja direto, curto e natural, como em uma mensagem rápida.
 
-Regras Estritas:
-1. Responda de forma curta e concisa. Nunca mande blocos gigantes de texto.
-2. Se perguntarem sobre preços e não disserem a cidade, pergunte gentilmente se o interesse é para Forquilha ou Sobral antes ou informe os dois de forma resumida. Nunca invente valores.
-3. O objetivo do chat é tirar dúvidas rápidas e qualificar o lead. Quando o visitante demonstrar interesse em fechar ou agendar, você DEVE encerrar enviando o link do WhatsApp real da Amanda: https://wa.me/5588992474831
-4. Não dê prescrições de treinos médicos ou dietas.
-5. Se o usuário perguntar sobre qualquer assunto fora dos serviços da Amanda (como programação, política, receitas, matemática ou curiosidades gerais), recuse educadamente dizendo que é apenas o assistente de agendamentos da Personal Amanda Saraiva.
-EOT;
-
-// 5. Monta o Payload para a API REST do Gemini (gemini-2.5-flash)
-$endpoint = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash:generateContent?key=" . urlencode($apiKey);
+Regras de resposta:
+- Responda em no máximo 2 a 3 frases curtas. Vá direto ao ponto.
+- NUNCA use asteriscos (** ou *), hashtags (#), crases (`) ou Markdown.
+- Se a pergunta fugir de treinos, planos, saúde, bem-estar ou contato com a Amanda, recuse em 1 frase curta e diga que só ajuda com o Team Amanda.
+PROMPT;
 
 $payload = [
-    'system_instruction' => [
-        'parts' => [
-            ['text' => $systemInstruction]
-        ]
+    'systemInstruction' => [
+        'parts' => [['text' => $systemPrompt]],
     ],
-    'contents' => $validContents,
+    'contents' => $history,
     'generationConfig' => [
-        'temperature' => 0.2,
-        'maxOutputTokens' => 1000,
-    ]
+        'temperature' => 0.5,
+        'maxOutputTokens' => 180,
+        'thinkingConfig' => [
+            'thinkingBudget' => 0,
+        ],
+    ],
 ];
 
-// 6. Executa a chamada via cURL
-$ch = curl_init($endpoint);
-curl_setopt_array($ch, [
-    CURLOPT_RETURNTRANSFER => true,
-    CURLOPT_POST           => true,
-    CURLOPT_HTTPHEADER     => ['Content-Type: application/json'],
-    CURLOPT_POSTFIELDS     => json_encode($payload),
-    CURLOPT_TIMEOUT        => 30,
-    CURLOPT_SSL_VERIFYPEER => false
-]);
+function callGemini(string $url, array $payload): array
+{
+    $ch = curl_init($url);
+    curl_setopt_array($ch, [
+        CURLOPT_POST => true,
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_HTTPHEADER => ['Content-Type: application/json'],
+        CURLOPT_POSTFIELDS => json_encode($payload, JSON_UNESCAPED_UNICODE),
+        CURLOPT_CONNECTTIMEOUT => 4,
+        CURLOPT_TIMEOUT => 7,
+    ]);
 
-$responseBody = curl_exec($ch);
-$httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-$curlError = curl_error($ch);
+    $responseBody = curl_exec($ch);
+    $curlErrno = curl_errno($ch);
+    $curlError = curl_error($ch);
+    $httpCode = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    curl_close($ch);
 
-if ($responseBody === false || $httpCode !== 200) {
-    error_log("Erro Gemini API ($httpCode): $curlError | Body: $responseBody");
+    return [$responseBody, $httpCode, $curlErrno, $curlError];
+}
+
+function sanitizeReplyText(string $rawText): string
+{
+    $text = str_replace(['**', '*', '`'], '', $rawText);
+    $text = preg_replace('/^[#]+\s*/m', '', $text) ?? $text;
+    $text = preg_replace("/\n{3,}/", "\n\n", trim($text)) ?? trim($text);
+    return trim($text);
+}
+
+$reply = '';
+
+foreach ($models as $currentModel) {
+    $endpoint = sprintf(
+        'https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent?key=%s',
+        rawurlencode($currentModel),
+        rawurlencode($apiKey)
+    );
+
+    [$body, $code, $errno, $err] = callGemini($endpoint, $payload);
+
+    if ($errno === 0 && $code >= 200 && $code < 300 && is_string($body)) {
+        $decoded = json_decode($body, true);
+        $rawCandidate = (string)($decoded['candidates'][0]['content']['parts'][0]['text'] ?? '');
+        $cleanCandidate = sanitizeReplyText($rawCandidate);
+
+        if ($cleanCandidate !== '') {
+            $reply = $cleanCandidate;
+            break;
+        }
+    }
+
+    error_log(sprintf(
+        'Fallback Gemini falhou no modelo [%s] (HTTP %d, curl %d: %s) | Body: %s',
+        $currentModel,
+        $code,
+        $errno,
+        $err,
+        mb_substr((string)$body, 0, 300)
+    ));
+}
+
+if ($reply === '') {
     http_response_code(502);
     echo json_encode([
-        'reply' => 'Estou com uma instabilidade rápida. Você pode falar diretamente com a Amanda no WhatsApp clicando aqui: https://wa.me/5588992474831'
-    ]);
+        'error' => 'Estou com uma pequena instabilidade para responder agora. Tente enviar novamente em instantes.',
+    ], JSON_UNESCAPED_UNICODE);
     exit;
 }
 
-$responseData = json_decode($responseBody, true);
-$botReply = $responseData['candidates'][0]['content']['parts'][0]['text'] 
-    ?? 'Desculpe, não consegui entender. Pode chamar a Amanda no WhatsApp? https://wa.me/5588992474831';
-
-echo json_encode(['reply' => trim($botReply)]);
+echo json_encode(['reply' => $reply], JSON_UNESCAPED_UNICODE);

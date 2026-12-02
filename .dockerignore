@@ -1,0 +1,8 @@
+.git
+.gitignore
+.env
+public
+firebase.json
+.firebaserc
+dev-router.php
+*.md
