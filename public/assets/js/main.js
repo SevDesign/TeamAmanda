@@ -14,6 +14,13 @@ document.addEventListener('DOMContentLoaded', function () {
     yearElement.textContent = new Date().getFullYear().toString();
   }
 
+  const avatarImg = document.querySelector('.avatar-img');
+  if (avatarImg) {
+    avatarImg.addEventListener('error', function () {
+      avatarImg.src = 'https://placehold.co/240x240/fceef1/a84a5a?text=AS';
+    }, { once: true });
+  }
+
   // 2. Tags interativas do perfil
   const pillTags = document.querySelectorAll('.pill-tag');
   const feedbackBox = document.getElementById('tagFeedbackBox');
@@ -219,19 +226,28 @@ document.addEventListener('DOMContentLoaded', function () {
   function updatePlanSimulator() {
     const cityObj = pricingByCity[currentCity];
 
+    function setActive(btn, isActive) {
+      btn.classList.toggle('active', isActive);
+      btn.setAttribute('aria-pressed', isActive ? 'true' : 'false');
+    }
+
     cityButtons.forEach(function (btn) {
-      btn.classList.toggle('active', btn.getAttribute('data-city') === currentCity);
+      setActive(btn, btn.getAttribute('data-city') === currentCity);
+    });
+
+    categoryButtons.forEach(function (btn) {
+      setActive(btn, btn.getAttribute('data-category') === currentCategory);
     });
 
     if (currentCategory === 'personal') {
-      btnGroupTrio.style.display = 'none';
+      btnGroupTrio.hidden = true;
       if (currentGroup === 'trio') currentGroup = 'individual';
     } else {
-      btnGroupTrio.style.display = 'block';
+      btnGroupTrio.hidden = false;
     }
 
     groupButtons.forEach(function (btn) {
-      btn.classList.toggle('active', btn.getAttribute('data-group') === currentGroup);
+      setActive(btn, btn.getAttribute('data-group') === currentGroup);
     });
 
     const categoryObj = cityObj.categories[currentCategory];
@@ -244,6 +260,7 @@ document.addEventListener('DOMContentLoaded', function () {
       card.className = 'price-item-card' + (idx === selectedFreqIndex ? ' selected' : '');
       card.setAttribute('role', 'button');
       card.setAttribute('tabindex', '0');
+      card.setAttribute('aria-pressed', idx === selectedFreqIndex ? 'true' : 'false');
       card.innerHTML =
         '<span class="price-freq">' + item.freq + '</span>' +
         '<span class="price-val">' + item.price + '</span>' +
@@ -274,6 +291,11 @@ document.addEventListener('DOMContentLoaded', function () {
     });
 
     const chosenItem = groupObj.items[selectedFreqIndex] || groupObj.items[0];
+    const planSummary = document.getElementById('planSummary');
+    if (planSummary) {
+      planSummary.textContent = cityObj.cityName + ', ' + categoryObj.label + ', ' + groupObj.label +
+        ': ' + chosenItem.freq + ', ' + chosenItem.price + ' ' + groupObj.suffix + '.';
+    }
     btnPlanWhatsappText.textContent = 'Consultar horários em ' + cityObj.cityName;
 
     const customMessage =
@@ -327,12 +349,6 @@ document.addEventListener('DOMContentLoaded', function () {
 
   categoryButtons.forEach(function (btn) {
     btn.addEventListener('click', function () {
-      categoryButtons.forEach(function (b) {
-        b.classList.remove('active');
-        b.setAttribute('aria-selected', 'false');
-      });
-      btn.classList.add('active');
-      btn.setAttribute('aria-selected', 'true');
       currentCategory = btn.getAttribute('data-category') || 'funcional';
       updatePlanSimulator();
       trackGaEvent('plan_simulator_interact', {
@@ -431,6 +447,49 @@ document.addEventListener('DOMContentLoaded', function () {
   const chatMessages = document.getElementById('chatMessages');
   const chatTypingIndicator = document.getElementById('chatTypingIndicator');
 
+  // Ajuste dinâmico ao teclado virtual no Mobile (iOS Safari / In-App Browser)
+  const mobileMediaQuery = window.matchMedia('(max-width: 768px)');
+  let lockedScrollY = 0;
+
+  function syncMobileViewport() {
+    const isOpen = chatWidgetWindow.classList.contains('is-open');
+
+    if (!isOpen || !mobileMediaQuery.matches) {
+      chatWidgetWindow.style.height = '';
+      chatWidgetWindow.style.top = '';
+      return;
+    }
+
+    if (window.visualViewport) {
+      chatWidgetWindow.style.height = window.visualViewport.height + 'px';
+      chatWidgetWindow.style.top = window.visualViewport.offsetTop + 'px';
+    } else {
+      chatWidgetWindow.style.height = window.innerHeight + 'px';
+      chatWidgetWindow.style.top = '0px';
+    }
+
+    scrollChatToBottom();
+  }
+
+  function setMobileBodyLock(lock) {
+    if (!mobileMediaQuery.matches) return;
+    if (lock) {
+      lockedScrollY = window.scrollY;
+      document.body.classList.add('chat-mobile-open');
+      document.body.style.top = '-' + lockedScrollY + 'px';
+    } else {
+      document.body.classList.remove('chat-mobile-open');
+      document.body.style.top = '';
+      window.scrollTo(0, lockedScrollY);
+    }
+  }
+
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', syncMobileViewport);
+    window.visualViewport.addEventListener('scroll', syncMobileViewport);
+  }
+  window.addEventListener('resize', syncMobileViewport);
+
   const chatHeaderStatus =
     chatWidgetWindow.querySelector('.chat-header-status, .status-text, small') ||
     Array.from(chatWidgetWindow.querySelectorAll('span, p, div')).find(function (el) {
@@ -474,21 +533,36 @@ document.addEventListener('DOMContentLoaded', function () {
     }
   }, 2000);
 
+  let lastFocusBeforeChat = null;
+
   function toggleChatWindow(triggerSource) {
     const isOpen = chatWidgetWindow.classList.toggle('is-open');
     chatWidgetWindow.setAttribute('aria-hidden', (!isOpen).toString());
+    chatWidgetWindow.inert = !isOpen;
     floatChatToggleBtn.setAttribute('aria-expanded', isOpen.toString());
 
     chatTeaserBubble.classList.remove('show');
     clearTimeout(teaserTimeoutShow);
     clearTimeout(teaserTimeoutHide);
 
+    setMobileBodyLock(isOpen);
+    syncMobileViewport();
+
+    if (!isOpen && lastFocusBeforeChat) {
+      lastFocusBeforeChat.focus();
+      lastFocusBeforeChat = null;
+    }
+
     if (isOpen) {
+      lastFocusBeforeChat = document.activeElement;
       warmUpBackend();
       trackGaEvent('chat_open', {
         trigger: triggerSource || 'button'
       });
-      setTimeout(function () { chatInput.focus(); }, 150);
+      setTimeout(function () {
+        chatInput.focus();
+        syncMobileViewport();
+      }, 150);
     }
   }
 
@@ -502,6 +576,30 @@ document.addEventListener('DOMContentLoaded', function () {
     toggleChatWindow('close');
   });
   chatInput.addEventListener('focus', warmUpBackend);
+
+  // Esc fecha o chat; em tela cheia (mobile) o foco fica preso dentro dele
+  document.addEventListener('keydown', function (e) {
+    if (!chatWidgetWindow.classList.contains('is-open')) return;
+
+    if (e.key === 'Escape') {
+      toggleChatWindow('escape');
+      return;
+    }
+
+    if (e.key === 'Tab' && mobileMediaQuery.matches) {
+      const focusables = chatWidgetWindow.querySelectorAll('button:not([disabled]), a[href], input:not([disabled])');
+      if (!focusables.length) return;
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    }
+  });
 
   // Rastreia cliques em links do WhatsApp gerados dentro do chat
   chatMessages.addEventListener('click', function (e) {
